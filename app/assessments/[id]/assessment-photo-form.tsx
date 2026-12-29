@@ -16,6 +16,10 @@ type Slot = {
   uploadExpiresAt: string;
 };
 type Run = { revision: number; ready: boolean; slots: Slot[] };
+type TestAssessment =
+  | { status: "running" }
+  | { status: "complete"; angles: Angle[]; revision: number }
+  | { status: "error"; message: string };
 type Upload = UploadInstructions & { angle: Angle; attemptId: string };
 type Draft = { file: File; preview: string } | "remove";
 type SaveRequest = {
@@ -62,6 +66,7 @@ export function AssessmentPhotoForm({ id }: { id: string }) {
   const [progress, setProgress] = useState<Partial<Record<Angle, number>>>({});
   const [preparing, setPreparing] = useState<Angle | null>(null);
   const [problem, setProblem] = useState("");
+  const [testAssessment, setTestAssessment] = useState<TestAssessment | null>(null);
   const draftRef = useRef(draft);
   const runRef = useRef<Run | null>(null);
   const busyRef = useRef(false);
@@ -311,6 +316,39 @@ export function AssessmentPhotoForm({ id }: { id: string }) {
     }
   }
 
+  async function runTestAssessment() {
+    const current = runRef.current;
+    const signal = lifetime.current?.signal;
+    if (!current?.ready || editing || busyRef.current || !signal || signal.aborted) return;
+
+    busyRef.current = true;
+    setBusy(true);
+    setTestAssessment({ status: "running" });
+    try {
+      const response = await fetch(`${base}/test-assessment`, { method: "POST", signal });
+      const result = await response.json();
+      if (!response.ok) {
+        const blocked = (result.slots as Pick<Slot, "angle" | "status">[] | undefined)
+          ?.map(({ angle, status }) => `${angle} (${status.replaceAll("_", " ")})`).join(", ");
+        const message = result.error ?? "Couldn’t run the test assessment. Try again.";
+        setTestAssessment({ status: "error", message: blocked ? `${message}. ${blocked}.` : message });
+        if (response.status === 409) await load().catch(() => undefined);
+        return;
+      }
+      if (result.status !== "test_complete" || !Array.isArray(result.angles)) {
+        throw new Error("Unexpected assessment response");
+      }
+      setTestAssessment({ status: "complete", angles: result.angles, revision: current.revision });
+    } catch {
+      if (!signal.aborted) {
+        setTestAssessment({ status: "error", message: "Couldn’t run the test assessment. Try again." });
+      }
+    } finally {
+      busyRef.current = false;
+      if (!signal.aborted) setBusy(false);
+    }
+  }
+
   if (!run) return problem
     ? <div role="alert">{problem} <button type="button" onClick={() => { if (lifetime.current) void open(lifetime.current.signal); }}>Retry</button></div>
     : <p role="status">Loading photo slots…</p>;
@@ -387,8 +425,20 @@ export function AssessmentPhotoForm({ id }: { id: string }) {
         {editing && <span>Photos upload after you save.</span>}
         {editing ? <button className="photo-primary" type="button" disabled={busy || !selected} onClick={() => void save()}>
           {busy ? "Saving…" : "Save"}
-        </button> : !pending && !busy && <button className="photo-link" type="button" onClick={() => setEditing(true)}>Edit photos</button>}
+        </button> : <>
+          <button className="photo-primary" type="button" disabled={busy || !run.ready} onClick={() => void runTestAssessment()}>
+            {testAssessment?.status === "running" ? "Testing assessment…" : "Test assessment"}
+          </button>
+          {!pending && !busy && <button className="photo-link" type="button" onClick={() => {
+            setTestAssessment(null);
+            setEditing(true);
+          }}>Edit photos</button>}
+        </>}
       </div>
+      {!editing && testAssessment?.status === "error" && <p className="photo-error" role="alert">{testAssessment.message}</p>}
+      {!editing && run.ready && testAssessment?.status === "complete" && testAssessment.revision === run.revision && (
+        <p className="photo-ready" role="status">Test assessment complete for {testAssessment.angles.join(", ")}.</p>
+      )}
     </div>
   );
 }

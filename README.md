@@ -27,6 +27,8 @@ pnpm build
 
 Start the full stack with `pnpm dev` from `fitconnect-backend/`, then use **New assessment** or open an existing run. Choose one to three photos and select **Save** to start upload. Set `FITCONNECT_WEB_ORIGIN` in `.env.local` only if you change the development origin from `http://127.0.0.1:3000`. Use the same origin in the browser and the R2 CORS rule.
 
+When every selected photo is ready, select **Test assessment** on the run page. The app shows the test result and the angles that FastAPI received.
+
 The browser suite uses synthetic photos, an isolated PostgreSQL database in Docker, and a controlled local storage adapter:
 
 ```bash

@@ -11,6 +11,8 @@ const db = await photoTestDatabase();
 process.env.DATABASE_URL = db.databaseUrl;
 process.env.FILE_STORAGE_URL = 'http://127.0.0.1:4301';
 process.env.FILE_STORAGE_KEY = 'synthetic-photo-test-storage-key';
+process.env.AI_SERVICE_URL = 'http://127.0.0.1:4301';
+process.env.AI_INTERNAL_TOKEN = 'synthetic-assessment-test-token';
 const { app } = await import(new URL('apps/base-project/dist/app.js', backend));
 const { photoRepository } = await import(new URL('apps/base-project/dist/composition.js', backend));
 const objects = new Map();
@@ -54,6 +56,17 @@ async function handle(request, response) {
     return;
   }
   const input = JSON.parse(bytes.toString());
+  if (url.pathname === '/internal/assessments') {
+    if (request.headers.authorization !== `Bearer ${process.env.AI_INTERNAL_TOKEN}` ||
+        !input.photos.every(({ downloadUrl }) => objects.has(new URL(downloadUrl).searchParams.get('key')))) {
+      response.writeHead(400).end();
+      return;
+    }
+    response.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({
+      runId: input.runId, status: 'test_complete', angles: input.photos.map(({ angle }) => angle),
+    }));
+    return;
+  }
   if (url.pathname === '/read') {
     const image = objects.get(input.key);
     if (!image) {
@@ -74,6 +87,12 @@ async function handle(request, response) {
       await photoRepository.applyCompletion({ attemptId, sourceKey: input.key,
         processedKey, status: 'ready', width: 20, height: 30 });
     }
+  }
+  if (url.pathname === '/sign-download') {
+    response.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({
+      url: 'https://storage.example/processed?' + new URLSearchParams({ key: input.key }),
+    }));
+    return;
   }
   const result = url.pathname === '/sign'
     ? { url: 'http://127.0.0.1:4301/put?' + new URLSearchParams({ key: input.key }),

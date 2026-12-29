@@ -32,6 +32,7 @@ test("save triggers PUTs, ready photos reopen, and slot errors preserve sibling 
   }
   await expect(page.getByText("Couldn’t process this photo. Select another file.")).toBeVisible();
   await expect(page.getByText("Ready", { exact: true })).toHaveCount(2);
+  await expect(page.getByRole("button", { name: "Test assessment", exact: true })).toBeDisabled();
   const status = await (await request.get(`${directApi}/assessment-runs/${id}/photos`)).json();
   const failed = status.slots.find((slot: { status: string }) => slot.status === "failed");
   await choosePhoto(page, failed.angle, "#a3402c");
@@ -47,6 +48,17 @@ test("save triggers PUTs, ready photos reopen, and slot errors preserve sibling 
   for (const preview of await previews.all()) {
     await expect.poll(() => preview.evaluate((image: HTMLImageElement) => image.naturalWidth)).toBeGreaterThan(0);
   }
+  const trigger = page.getByRole("button", { name: "Test assessment", exact: true });
+  await page.route("**/test-assessment", (route) => route.fulfill({
+    status: 503, json: { error: "Test assessment is unavailable" },
+  }), { times: 1 });
+  await trigger.click();
+  await expect(page.getByText("Test assessment is unavailable", { exact: true })).toBeVisible();
+  const completed = page.waitForResponse((response) => response.url().endsWith(`/assessment-runs/${id}/test-assessment`));
+  await trigger.click();
+  expect((await completed).status()).toBe(200);
+  await expect(page.getByText("Test assessment complete for front, side, back.")).toBeVisible();
+  expect(await puts(request)).toHaveLength(prior + 4);
 });
 
 test("reload distinguishes missing and present originals before any browser reconciliation", async ({ page, request }) => {
