@@ -34,13 +34,19 @@ function active(slot: Slot) {
   return slot.status === "awaiting_upload" || slot.status === "processing";
 }
 
+class PhotoRequestError extends Error {
+  constructor(readonly status: number, message: string) {
+    super(message);
+  }
+}
+
 async function json<T>(url: string, body?: object): Promise<T> {
   const response = await fetch(url, body ? {
     method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body),
   } : { cache: "no-store" });
   if (!response.ok) {
     const failure = await response.json().catch(() => null);
-    throw new Error(failure?.error ?? "Couldn’t load photo status.");
+    throw new PhotoRequestError(response.status, failure?.error ?? "Couldn’t load photo status.");
   }
   return response.json();
 }
@@ -82,6 +88,14 @@ export function AssessmentPhotoForm({ id }: { id: string }) {
         (previous.status === "processing" && slot.status === "awaiting_upload"))) return previous;
       return slot;
     });
+    for (const angle of angles) {
+      const local = localFiles.current[angle];
+      const slot = slots.find((item) => item.angle === angle);
+      if (local && (!slot || slot.attemptId !== local.attemptId || slot.status === "ready" ||
+        (slot.status === "failed" && slot.error !== "processing_failed"))) {
+        delete localFiles.current[angle];
+      }
+    }
     const merged = { ...next, slots, ready: slots.length > 0 && slots.every((slot) => slot.status === "ready") };
     runRef.current = merged;
     setRun(merged);
@@ -142,9 +156,14 @@ export function AssessmentPhotoForm({ id }: { id: string }) {
     return () => { stopped = true; clearTimeout(timer); };
   }, [load, pending]);
 
+  function isCurrentUpload(angle: Angle, attemptId: string) {
+    return runRef.current?.slots.some((slot) =>
+      slot.angle === angle && slot.attemptId === attemptId && slot.status === "awaiting_upload");
+  }
+
   async function upload(slot: Upload, file: Blob) {
     const signal = lifetime.current?.signal;
-    if (!signal || signal.aborted) return;
+    if (!signal || signal.aborted || !isCurrentUpload(slot.angle, slot.attemptId)) return;
     localFiles.current[slot.angle] = { body: file, upload: slot, attemptId: slot.attemptId };
     setProgress((state) => ({ ...state, [slot.angle]: 0 }));
     let status = 0;
@@ -258,7 +277,7 @@ export function AssessmentPhotoForm({ id }: { id: string }) {
       const files = operation.files;
       for (const slot of result.slots) {
         const body = files[slot.angle];
-        if (body && slot.saveId === operation.manifest.saveId && slot.status === "awaiting_upload") {
+        if (body && slot.saveId === operation.manifest.saveId && isCurrentUpload(slot.angle, slot.attemptId)) {
           localFiles.current[slot.angle] = { body, attemptId: slot.attemptId, manifest: operation.manifest };
         }
       }
@@ -268,13 +287,24 @@ export function AssessmentPhotoForm({ id }: { id: string }) {
         if (file) return upload(instruction, file);
       }));
       for (const slot of result.slots) {
-        if (slot.status === "awaiting_upload" && files[slot.angle] &&
+        if (isCurrentUpload(slot.angle, slot.attemptId) && files[slot.angle] &&
           !result.uploads.some((instruction) => instruction.angle === slot.angle)) {
           await reconcile(slot);
         }
       }
     } catch (error) {
-      setProblem((error as Error).message);
+      if (error instanceof PhotoRequestError && error.status === 409) {
+        request.current = null;
+        try {
+          const latest = await load();
+          await Promise.allSettled(latest.slots.filter((slot) => slot.status === "awaiting_upload").map(reconcile));
+          setProblem("Photos changed. Review the current selection and save again.");
+        } catch {
+          setProblem("Photos changed, but the latest selection couldn’t be loaded. Try saving again.");
+        }
+      } else {
+        setProblem((error as Error).message);
+      }
     } finally {
       busyRef.current = false;
       setBusy(false);
@@ -293,7 +323,6 @@ export function AssessmentPhotoForm({ id }: { id: string }) {
       <div className="photo-grid">
         {angles.map((angle) => {
           const slot = run.slots.find((item) => item.angle === angle);
-          const item = draft[angle];
           const remote = presence[angle]?.attemptId === slot?.attemptId ? presence[angle]?.value : null;
           const local = localFiles.current[angle];
           const retryable = slot && local?.attemptId === slot.attemptId &&
@@ -302,6 +331,7 @@ export function AssessmentPhotoForm({ id }: { id: string }) {
             local?.attemptId === slot.attemptId;
           const recover = slot && (slot.status === "failed" ||
             (slot.status === "awaiting_upload" && remote === "missing" && !retryable));
+          const item = editing || recover ? draft[angle] : undefined;
           const editable = editing && !pending || Boolean(recover);
           const preview = item === "remove" ? null : item?.preview ?? slot?.preview;
           return (

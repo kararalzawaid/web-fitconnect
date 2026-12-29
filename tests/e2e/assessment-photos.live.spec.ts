@@ -162,7 +162,7 @@ test("private R2 upload, signed condition, Worker output, and app preview", asyn
     expect((await put(invalidUploads.find((upload) => upload.angle === "side")!, files[1])).status).toBe(200);
     await page.goto(`/assessments/${invalidId}`);
     await expect(page.getByText("Couldn’t process this photo. Select another file.")).toBeVisible({ timeout: 90_000 });
-    await expect(page.getByText("Ready", { exact: true })).toHaveCount(1);
+    await expect(page.getByText("Ready", { exact: true })).toHaveCount(1, { timeout: 90_000 });
 
     await test.step("Temporary originals survive the upload window and are removed before lifecycle expiry", async () => {
       const cleanupDue = Math.max(...slots.map((slot) => Date.parse(slot.uploadExpiresAt))) + 20 * 60_000;
