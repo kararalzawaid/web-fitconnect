@@ -453,7 +453,7 @@ test("checking an upload in a stale draft tab opens the already saved snapshot",
   await expect(check).toHaveCount(0);
 });
 
-test("the legacy saved view reopens its seven groups and exact preview without analysis", async ({ page, request }) => {
+test("the regional saved view reopens its eight regions and exact preview without analysis", async ({ page, request }) => {
   const { id } = await (await request.post(directApi + "/assessment-runs", { data: {} })).json();
   const api = `${directApi}/assessment-runs/${id}`;
   await page.goto("about:blank");
@@ -464,14 +464,12 @@ test("the legacy saved view reopens its seven groups and exact preview without a
   } })).json();
   expect((await request.put(upload.url, { data: photo, headers: upload.headers })).status()).toBe(200);
   await request.post(fixture + "/deliver", { data: { key: (await puts(request)).at(-1) } });
-  const ready = await (await request.get(api + "/photos")).json();
-  const attemptId = ready.slots.find((slot: { angle: string }) => slot.angle === "front").attemptId;
-  expect((await request.post(fixture + "/seed-legacy-assessment", { data: { runId: id, attemptId } })).status()).toBe(204);
+  expect((await request.post(api + "/physique-assessment", { headers: { "x-photo-revision": "1" } })).status()).toBe(200);
   const count = await (await request.post(fixture + "/analysis-count", { data: {} })).json();
   await page.goto(`/assessments/${id}`);
   const image = page.getByRole("img", { name: "front assessment photo" });
-  await expect(page.getByRole("region", { name: "Chest", exact: true })).toBeVisible();
-  await expect(page.getByRole("region", { name: "Upper chest" })).toHaveCount(0);
+  await expect(page.getByRole("region", { name: "Upper chest", exact: true })).toBeVisible();
+  await expect(page.getByRole("region", { name: "Chest", exact: true })).toHaveCount(0);
   const url = await image.evaluate((img: HTMLImageElement) => img.src);
   expect(await (await request.get(url)).body()).toEqual(photo);
   const result = page.getByRole("region", { name: "Mock assessment" });
@@ -479,9 +477,9 @@ test("the legacy saved view reopens its seven groups and exact preview without a
   for (const width of [1440, 390]) {
     await page.setViewportSize({ width, height: 900 });
     await page.reload();
-    await expect(result.getByRole("heading", { level: 3 })).toHaveCount(7);
-    await expect(result.getByRole("region", { name: "Chest", exact: true })).toBeVisible();
-    await expect(result.getByRole("region", { name: "Upper chest" })).toHaveCount(0);
+    await expect(result.getByRole("heading", { level: 3 })).toHaveCount(8);
+    await expect(result.getByRole("region", { name: "Upper chest", exact: true })).toBeVisible();
+    await expect(result.getByRole("region", { name: "Chest", exact: true })).toHaveCount(0);
     expect(await result.innerText()).toBe(originalResult);
     await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth)).toBe(width);
     await expect(image).toBeVisible();

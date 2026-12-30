@@ -5,7 +5,7 @@ import { useState } from "react";
 import { PhysiqueAssessment, type PhysiqueResult } from "./physique-assessment";
 
 export type SavedAssessment = {
-  version: 1 | 2;
+  version: 2;
   result: PhysiqueResult;
   photos: { angle: "front" | "side" | "back"; attemptId: string; preview: string }[];
 };
