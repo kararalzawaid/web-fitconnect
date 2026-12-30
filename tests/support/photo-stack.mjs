@@ -99,6 +99,20 @@ async function handle(request, response) {
     response.writeHead(204).end();
     return;
   }
+  if (url.pathname === '/seed-legacy-assessment') {
+    const groups = ['chest', 'shoulders', 'biceps', 'triceps', 'abdominals', 'back', 'legs'];
+    const result = {
+      runId: input.runId, angles: ['front'], status: 'complete', mode: 'mock', guidelineVersion: '1',
+      muscleGroups: Object.fromEntries(groups.map(group => [group, { visibility: 'unclear', observation: null }])),
+    };
+    await db.pool.query(
+      'INSERT INTO assessment_results (run_id,version,photo_revision,result) VALUES ($1,1,1,$2)',
+      [input.runId, result]
+    );
+    await db.pool.query("INSERT INTO assessment_result_photos VALUES ($1,'front',$2)", [input.runId, input.attemptId]);
+    response.writeHead(204).end();
+    return;
+  }
   if (url.pathname === '/internal/physique-assessments') {
     analysisRequests++;
     if (request.headers.authorization !== `Bearer ${process.env.AI_INTERNAL_TOKEN}` ||
@@ -106,14 +120,22 @@ async function handle(request, response) {
       response.writeHead(400).end();
       return;
     }
+    const legacy = input.version === 1;
+    const groups = [
+      ...(legacy ? ['chest'] : ['upper_chest', 'lower_chest']),
+      'shoulders', 'biceps', 'triceps', 'abdominals', 'back', 'legs',
+    ];
     response.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({
-      runId: input.runId, angles: input.photos.map(({ angle }) => angle),
-        status: 'complete', mode: 'mock', guidelineVersion: '1',
-        muscleGroups: Object.fromEntries(
-          ['chest', 'shoulders', 'biceps', 'triceps', 'abdominals', 'back', 'legs'].map(
-            (group) => [group, { visibility: 'unclear', observation: null }]
-          )
-        ),
+      version: input.version,
+      result: {
+        runId: input.runId, angles: input.photos.map(({ angle }) => angle),
+        status: 'complete', mode: 'mock', guidelineVersion: String(input.version),
+        [legacy ? 'muscleGroups' : 'regions']: Object.fromEntries(groups.map((group) => [group, {
+          visibility: group === 'upper_chest' ? 'visible' : 'unclear',
+          observation: group === 'upper_chest' ? `Front view fixture result ${analysisRequests}` : null,
+          ...(legacy ? {} : { limitations: group === 'legs' ? ['crop', 'view_unavailable'] : [] }),
+        }])),
+      },
     }));
     return;
   }

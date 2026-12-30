@@ -79,6 +79,100 @@ test("save triggers PUTs, ready photos reopen, and slot errors preserve sibling 
     createHash("sha256").update(await (await request.get(url)).body()).digest("hex")))).toEqual(hashes);
   expect(physiqueRequests).toEqual(["POST", "POST"]);
   expect(await (await request.post(fixture + "/analysis-count", { data: {} })).json()).toBe(modelCalls);
+  const originalView = page.getByRole("region", { name: "Mock assessment" });
+  const originalResult = await originalView.innerText();
+  for (const width of [1440, 390]) {
+    await page.setViewportSize({ width, height: 900 });
+    await page.reload();
+    await expect(originalView.getByRole("heading", { level: 3 })).toHaveCount(8);
+    await expect(originalView.getByRole("region", { name: "Upper chest" })).toBeVisible();
+    await expect(originalView.getByRole("region", { name: "Legs" })).toContainText("Crop, View unavailable");
+    expect(await originalView.innerText()).toBe(originalResult);
+    await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth)).toBe(width);
+    const reopened = await previews.evaluateAll(images => images.map(image => (image as HTMLImageElement).src));
+    expect(reopened).toEqual(previewUrls);
+    expect(await Promise.all(reopened.map(async (url) =>
+      createHash("sha256").update(await (await request.get(url)).body()).digest("hex")))).toEqual(hashes);
+  }
+  expect(physiqueRequests).toEqual(["POST", "POST"]);
+  expect(await (await request.post(fixture + "/analysis-count", { data: {} })).json()).toBe(modelCalls);
+  const recheck = page.getByRole("button", { name: "Recheck assessment" });
+  let finishPreview!: () => void;
+  const waitForPreview = new Promise<void>(resolve => { finishPreview = resolve; });
+  await page.route("**/physique-assessment/recheck", async route => {
+    await waitForPreview;
+    await route.continue();
+  }, { times: 1 });
+  await recheck.click();
+  try {
+    await expect(page.getByRole("button", { name: "Rechecking…" })).toBeDisabled();
+    await expect(page.getByRole("button", { name: "Delete assessment" })).toBeDisabled();
+    expect(await originalView.innerText()).toBe(originalResult);
+  } finally {
+    finishPreview();
+  }
+  await expect(page.getByRole("heading", { name: "Recheck preview" })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Mock assessment" })).toBeVisible();
+  await expect(page.getByRole("button", { name: "Delete assessment" })).toBeVisible();
+  await page.getByRole("button", { name: "Dismiss preview" }).click();
+  await expect(page.getByRole("heading", { name: "Recheck preview" })).toHaveCount(0);
+  expect(await originalView.innerText()).toBe(originalResult);
+  await recheck.click();
+  await expect(page.getByRole("heading", { name: "Recheck preview" })).toBeVisible();
+  await page.reload();
+  await expect(page.getByRole("heading", { name: "Recheck preview" })).toHaveCount(0);
+  await page.route("**/physique-assessment/recheck", route => route.fulfill({
+    status: 503, json: { error: "Couldn’t recheck the assessment. Try again." },
+  }), { times: 1 });
+  await recheck.click();
+  await expect(page.getByRole("alert").filter({ hasText: "Couldn’t recheck" })).toBeVisible();
+  expect(await originalView.innerText()).toBe(originalResult);
+  await expect(page.getByRole("heading", { name: "Mock assessment" })).toBeVisible();
+  expect(await (await request.post(fixture + "/analysis-count", { data: {} })).json()).toBe(modelCalls + 2);
+
+  await page.route("**/physique-assessment/recheck", route => route.fulfill({
+    status: 404, json: { error: "Route not found" },
+  }), { times: 1 });
+  await recheck.click();
+  await expect(page.getByRole("alert").filter({ hasText: "Recheck is unavailable" })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Mock assessment" })).toBeVisible();
+  await expect(previews).toHaveCount(3);
+
+  await recheck.click();
+  const previewView = page.getByRole("region", { name: "Recheck preview" });
+  const savedView = page.getByRole("region", { name: "Mock assessment" });
+  await expect(previewView).toBeVisible();
+  await expect(previewView.getByText("Mock assessment", { exact: true })).toBeVisible();
+  const observation = await previewView.getByText(/Front view fixture result/).textContent();
+  await expect(savedView.getByText(observation!)).toHaveCount(0);
+  await page.getByRole("button", { name: "Save recheck" }).click();
+  await expect(previewView).toHaveCount(0);
+  await expect(savedView.getByText(observation!)).toBeVisible();
+  await page.reload();
+  await expect(savedView.getByText(observation!)).toBeVisible();
+  expect(await (await request.post(fixture + "/analysis-count", { data: {} })).json()).toBe(modelCalls + 3);
+
+  let allowRecheck!: () => void;
+  let markPending!: () => void;
+  const pending = new Promise<void>((resolve) => { markPending = resolve; });
+  const held = new Promise<void>((resolve) => { allowRecheck = resolve; });
+  await page.route("**/physique-assessment/recheck", async (route) => {
+    markPending();
+    await held;
+    await route.continue();
+  }, { times: 1 });
+  await recheck.click();
+  await pending;
+  try {
+    expect((await request.delete(`${directApi}/assessment-runs/${id}`)).ok()).toBeTruthy();
+  } finally {
+    allowRecheck();
+  }
+  await expect(page.getByRole("alert").filter({ hasText: "This assessment is no longer available" })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Recheck preview" })).toHaveCount(0);
+  await expect(previews).toHaveCount(0);
+
+
 });
 
 test("reload distinguishes missing and present originals before any browser reconciliation", async ({ page, request }) => {
@@ -341,15 +435,68 @@ test("checking an upload in a stale draft tab opens the already saved snapshot",
     saveId: crypto.randomUUID(), expectedRevision: 0,
     slots: [{ angle: "front", action: "upload", sizeBytes: photo.length }],
   } })).json();
+  const old = await (await request.get(api + "/photos")).json();
+  let assessmentSaved = false;
+  await page.route(/\/photos$/, route => route.fulfill({ json: old }));
+  await page.route(/\/photos\/front\/reconcile$/, route =>
+    assessmentSaved ? route.continue() : route.fulfill({ json: { ...old, presence: "missing" } }),
+  );
   await page.goto(`/assessments/${id}`);
   const check = page.getByRole("button", { name: "Check upload status", exact: true });
   await expect(check).toBeVisible();
-  const old = await (await request.get(api + "/photos")).json();
-  await page.route(/\/photos$/, route => route.fulfill({ json: old }));
   expect((await request.put(upload.url, { data: photo, headers: upload.headers })).status()).toBe(200);
   await request.post(fixture + "/deliver", { data: { key: (await puts(request))[prior] } });
   expect((await request.post(api + "/physique-assessment", { headers: { "x-photo-revision": "1" } })).status()).toBe(200);
+  assessmentSaved = true;
   await check.click();
   await expect(page.getByRole("heading", { name: "Mock assessment" })).toBeVisible();
   await expect(check).toHaveCount(0);
+});
+
+test("the legacy saved view reopens its seven groups and exact preview without analysis", async ({ page, request }) => {
+  const { id } = await (await request.post(directApi + "/assessment-runs", { data: {} })).json();
+  const api = `${directApi}/assessment-runs/${id}`;
+  await page.goto("about:blank");
+  const photo = await syntheticJpeg(page, "#344f55");
+  const { uploads: [upload] } = await (await request.post(api + "/photo-saves", { data: {
+    saveId: crypto.randomUUID(), expectedRevision: 0,
+    slots: [{ angle: "front", action: "upload", sizeBytes: photo.length }],
+  } })).json();
+  expect((await request.put(upload.url, { data: photo, headers: upload.headers })).status()).toBe(200);
+  await request.post(fixture + "/deliver", { data: { key: (await puts(request)).at(-1) } });
+  const ready = await (await request.get(api + "/photos")).json();
+  const attemptId = ready.slots.find((slot: { angle: string }) => slot.angle === "front").attemptId;
+  expect((await request.post(fixture + "/seed-legacy-assessment", { data: { runId: id, attemptId } })).status()).toBe(204);
+  const count = await (await request.post(fixture + "/analysis-count", { data: {} })).json();
+  await page.goto(`/assessments/${id}`);
+  const image = page.getByRole("img", { name: "front assessment photo" });
+  await expect(page.getByRole("region", { name: "Chest", exact: true })).toBeVisible();
+  await expect(page.getByRole("region", { name: "Upper chest" })).toHaveCount(0);
+  const url = await image.evaluate((img: HTMLImageElement) => img.src);
+  expect(await (await request.get(url)).body()).toEqual(photo);
+  const result = page.getByRole("region", { name: "Mock assessment" });
+  const originalResult = await result.innerText();
+  for (const width of [1440, 390]) {
+    await page.setViewportSize({ width, height: 900 });
+    await page.reload();
+    await expect(result.getByRole("heading", { level: 3 })).toHaveCount(7);
+    await expect(result.getByRole("region", { name: "Chest", exact: true })).toBeVisible();
+    await expect(result.getByRole("region", { name: "Upper chest" })).toHaveCount(0);
+    expect(await result.innerText()).toBe(originalResult);
+    await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth)).toBe(width);
+    await expect(image).toBeVisible();
+    expect(await image.evaluate((img: HTMLImageElement) => img.src)).toBe(url);
+    expect(await (await request.get(url)).body()).toEqual(photo);
+  }
+  expect(await (await request.post(fixture + "/analysis-count", { data: {} })).json()).toBe(count);
+
+  await page.getByRole("button", { name: "Recheck assessment" }).click();
+  await expect(page.getByRole("heading", { name: "Recheck preview" })).toBeVisible();
+  expect((await request.delete(api)).ok()).toBeTruthy();
+  await page.getByRole("button", { name: "Save recheck" }).click();
+  await expect(page.getByRole("alert").filter({ hasText: "This assessment is no longer available" })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Recheck preview" })).toHaveCount(0);
+  await expect(result).toHaveCount(0);
+  await expect(image).toHaveCount(0);
+
 });
