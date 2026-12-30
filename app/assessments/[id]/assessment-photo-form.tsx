@@ -4,6 +4,8 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { compressPhoto, isAssessmentPhoto } from "@/lib/assessment-photos/compress";
 import { putPhoto, type UploadInstructions } from "@/lib/assessment-photos/upload";
 
+import { SavedAssessmentView, type SavedAssessment } from "./saved-assessment";
+
 const angles = ["front", "side", "back"] as const;
 type Angle = (typeof angles)[number];
 type Slot = {
@@ -15,11 +17,10 @@ type Slot = {
   saveId: string;
   uploadExpiresAt: string;
 };
-type Run = { revision: number; ready: boolean; slots: Slot[] };
-type TestAssessment =
+type Run = { revision: number; saved: boolean; ready: boolean; slots: Slot[] };
+type PhysiqueState =
   | { status: "running" }
-  | { status: "complete"; angles: Angle[]; revision: number }
-  | { status: "error"; message: string };
+  | { status: "error"; message: string; revision: number };
 type Upload = UploadInstructions & { angle: Angle; attemptId: string };
 type Draft = { file: File; preview: string } | "remove";
 type SaveRequest = {
@@ -57,6 +58,7 @@ async function json<T>(url: string, body?: object): Promise<T> {
 
 export function AssessmentPhotoForm({ id }: { id: string }) {
   const base = `/api/assessment-runs/${encodeURIComponent(id)}`;
+  const [saved, setSaved] = useState<SavedAssessment | null>(null);
   const [run, setRun] = useState<Run | null>(null);
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState<Partial<Record<Angle, Draft>>>({});
@@ -66,7 +68,7 @@ export function AssessmentPhotoForm({ id }: { id: string }) {
   const [progress, setProgress] = useState<Partial<Record<Angle, number>>>({});
   const [preparing, setPreparing] = useState<Angle | null>(null);
   const [problem, setProblem] = useState("");
-  const [testAssessment, setTestAssessment] = useState<TestAssessment | null>(null);
+  const [physique, setPhysique] = useState<PhysiqueState | null>(null);
   const draftRef = useRef(draft);
   const runRef = useRef<Run | null>(null);
   const busyRef = useRef(false);
@@ -106,31 +108,47 @@ export function AssessmentPhotoForm({ id }: { id: string }) {
     setRun(merged);
   }, []);
 
+  const loadSaved = useCallback(async () => {
+    const detail = await json<{ assessment: SavedAssessment | null }>(base);
+    setSaved(detail.assessment);
+    return detail.assessment;
+  }, [base]);
+
+  const refreshIfSaved = useCallback(async (error: unknown) =>
+    error instanceof PhotoRequestError && error.status === 409 &&
+    Boolean(await loadSaved().catch(() => null)), [loadSaved]);
+
   const load = useCallback(async () => {
     const state = await json<Run>(`${base}/photos`);
+    if (state.saved) await loadSaved();
     accept(state);
     return state;
-  }, [accept, base]);
+  }, [accept, base, loadSaved]);
 
   const reconcile = useCallback(async (slot: Pick<Slot, "angle" | "attemptId">) => {
-    const next = await json<Run & { presence: Presence }>(`${base}/photos/${slot.angle}/reconcile`, {
-      attemptId: slot.attemptId,
-    });
-    accept(next);
-    setPresence((current) => ({ ...current, [slot.angle]: { attemptId: slot.attemptId, value: next.presence } }));
-  }, [accept, base]);
+    try {
+      const next = await json<Run & { presence: Presence }>(`${base}/photos/${slot.angle}/reconcile`, {
+        attemptId: slot.attemptId,
+      });
+      accept(next);
+      setPresence((current) => ({ ...current, [slot.angle]: { attemptId: slot.attemptId, value: next.presence } }));
+    } catch (error) {
+      if (!await refreshIfSaved(error)) throw error;
+    }
+  }, [accept, base, refreshIfSaved]);
 
   const open = useCallback(async (signal: AbortSignal) => {
     try {
       setProblem("");
+      if (await loadSaved() || signal.aborted) return;
       const state = await load();
-      if (signal.aborted) return;
+      if (state.saved || signal.aborted) return;
       setEditing(state.slots.length === 0);
       await Promise.all(state.slots.filter((slot) => slot.status === "awaiting_upload").map(reconcile));
     } catch (error) {
       if (!signal.aborted) setProblem((error as Error).message);
     }
-  }, [load, reconcile]);
+  }, [load, loadSaved, reconcile]);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -144,7 +162,7 @@ export function AssessmentPhotoForm({ id }: { id: string }) {
     };
   }, [open]);
 
-  const pending = run?.slots.some(active) ?? false;
+  const pending = !saved && (run?.slots.some(active) ?? false);
   useEffect(() => {
     if (!pending) return;
     let stopped = false;
@@ -210,6 +228,7 @@ export function AssessmentPhotoForm({ id }: { id: string }) {
         }
       }
     } catch (error) {
+      if (await refreshIfSaved(error)) return;
       setErrors((state) => ({ ...state, [angle]: (error as Error).message }));
     } finally {
       busyRef.current = false;
@@ -299,6 +318,7 @@ export function AssessmentPhotoForm({ id }: { id: string }) {
       }
     } catch (error) {
       if (error instanceof PhotoRequestError && error.status === 409) {
+        if (await refreshIfSaved(error)) return;
         request.current = null;
         try {
           const latest = await load();
@@ -316,38 +336,47 @@ export function AssessmentPhotoForm({ id }: { id: string }) {
     }
   }
 
-  async function runTestAssessment() {
+  async function runPhysiqueAssessment() {
     const current = runRef.current;
     const signal = lifetime.current?.signal;
     if (!current?.ready || editing || busyRef.current || !signal || signal.aborted) return;
 
     busyRef.current = true;
     setBusy(true);
-    setTestAssessment({ status: "running" });
+    setPhysique({ status: "running" });
+    const revision = current.revision;
     try {
-      const response = await fetch(`${base}/test-assessment`, { method: "POST", signal });
-      const result = await response.json();
+      const response = await fetch(`${base}/physique-assessment`, {
+        method: "POST", signal, headers: { "x-photo-revision": String(revision) },
+      });
       if (!response.ok) {
-        const blocked = (result.slots as Pick<Slot, "angle" | "status">[] | undefined)
+        const failure = await response.json().catch(() => null);
+        const slots = (failure?.slots as Pick<Slot, "angle" | "status">[] | undefined)
           ?.map(({ angle, status }) => `${angle} (${status.replaceAll("_", " ")})`).join(", ");
-        const message = result.error ?? "Couldn’t run the test assessment. Try again.";
-        setTestAssessment({ status: "error", message: blocked ? `${message}. ${blocked}.` : message });
-        if (response.status === 409) await load().catch(() => undefined);
+        const message = failure?.error ?? "Couldn’t run the physique assessment. Try again.";
+        let displayRevision = revision;
+        if (response.status === 409) {
+          const persisted = await loadSaved().catch(() => null);
+          if (persisted) return;
+          const refreshed = await load().catch(() => null);
+          displayRevision = refreshed?.revision ?? revision;
+        }
+        setPhysique({ status: "error", message: slots ? `${message}. ${slots}.` : message, revision: displayRevision });
         return;
       }
-      if (result.status !== "test_complete" || !Array.isArray(result.angles)) {
-        throw new Error("Unexpected assessment response");
-      }
-      setTestAssessment({ status: "complete", angles: result.angles, revision: current.revision });
+      if (!await loadSaved()) throw new Error("Saved result is unavailable");
+      setPhysique(null);
     } catch {
       if (!signal.aborted) {
-        setTestAssessment({ status: "error", message: "Couldn’t run the test assessment. Try again." });
+        setPhysique({ status: "error", message: "Couldn’t run the physique assessment. Try again.", revision });
       }
     } finally {
       busyRef.current = false;
       if (!signal.aborted) setBusy(false);
     }
   }
+
+  if (saved) return <SavedAssessmentView id={id} assessment={saved} />;
 
   if (!run) return problem
     ? <div role="alert">{problem} <button type="button" onClick={() => { if (lifetime.current) void open(lifetime.current.signal); }}>Retry</button></div>
@@ -426,18 +455,18 @@ export function AssessmentPhotoForm({ id }: { id: string }) {
         {editing ? <button className="photo-primary" type="button" disabled={busy || !selected} onClick={() => void save()}>
           {busy ? "Saving…" : "Save"}
         </button> : <>
-          <button className="photo-primary" type="button" disabled={busy || !run.ready} onClick={() => void runTestAssessment()}>
-            {testAssessment?.status === "running" ? "Testing assessment…" : "Test assessment"}
+          <button className="photo-primary" type="button" disabled={busy || !run.ready} onClick={() => void runPhysiqueAssessment()}>
+            {physique?.status === "running" ? "Running physique assessment…" : "Run physique assessment"}
           </button>
           {!pending && !busy && <button className="photo-link" type="button" onClick={() => {
-            setTestAssessment(null);
+            setPhysique(null);
             setEditing(true);
           }}>Edit photos</button>}
         </>}
       </div>
-      {!editing && testAssessment?.status === "error" && <p className="photo-error" role="alert">{testAssessment.message}</p>}
-      {!editing && run.ready && testAssessment?.status === "complete" && testAssessment.revision === run.revision && (
-        <p className="photo-ready" role="status">Test assessment complete for {testAssessment.angles.join(", ")}.</p>
+      {physique?.status === "running" && <p role="status">Analyzing your selected photos…</p>}
+      {!editing && physique?.status === "error" && physique.revision === run.revision && (
+        <p className="photo-error" role="alert">{physique.message}</p>
       )}
     </div>
   );

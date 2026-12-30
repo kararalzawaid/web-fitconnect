@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { expect, test, type APIRequestContext } from "@playwright/test";
 import { choosePhoto, syntheticJpeg } from "../support/photos";
 
@@ -7,6 +8,11 @@ const puts = async (request: APIRequestContext): Promise<string[]> =>
   (await request.get(fixture + "/puts")).json();
 
 test("save triggers PUTs, ready photos reopen, and slot errors preserve sibling progress", async ({ page, request }) => {
+  const physiqueRequests: string[] = [];
+  page.on("request", (request) => {
+    if (request.url().endsWith("/physique-assessment")) physiqueRequests.push(request.method());
+  });
+  const physique = page.getByRole("button", { name: "Run physique assessment", exact: true });
   await page.setViewportSize({ width: 390, height: 844 });
   await page.goto("/assessments");
   await page.getByRole("button", { name: "New assessment" }).click();
@@ -32,7 +38,7 @@ test("save triggers PUTs, ready photos reopen, and slot errors preserve sibling 
   }
   await expect(page.getByText("Couldn’t process this photo. Select another file.")).toBeVisible();
   await expect(page.getByText("Ready", { exact: true })).toHaveCount(2);
-  await expect(page.getByRole("button", { name: "Test assessment", exact: true })).toBeDisabled();
+  await expect(physique).toBeDisabled();
   const status = await (await request.get(`${directApi}/assessment-runs/${id}/photos`)).json();
   const failed = status.slots.find((slot: { status: string }) => slot.status === "failed");
   await choosePhoto(page, failed.angle, "#a3402c");
@@ -48,17 +54,31 @@ test("save triggers PUTs, ready photos reopen, and slot errors preserve sibling 
   for (const preview of await previews.all()) {
     await expect.poll(() => preview.evaluate((image: HTMLImageElement) => image.naturalWidth)).toBeGreaterThan(0);
   }
-  const trigger = page.getByRole("button", { name: "Test assessment", exact: true });
-  await page.route("**/test-assessment", (route) => route.fulfill({
-    status: 503, json: { error: "Test assessment is unavailable" },
-  }), { times: 1 });
-  await trigger.click();
-  await expect(page.getByText("Test assessment is unavailable", { exact: true })).toBeVisible();
-  const completed = page.waitForResponse((response) => response.url().endsWith(`/assessment-runs/${id}/test-assessment`));
-  await trigger.click();
-  expect((await completed).status()).toBe(200);
-  await expect(page.getByText("Test assessment complete for front, side, back.")).toBeVisible();
+  const previewUrls = await previews.evaluateAll((images) => images.map((image) => (image as HTMLImageElement).src));
+  const hashes = await Promise.all(previewUrls.map(async (url) =>
+    createHash("sha256").update(await (await request.get(url)).body()).digest("hex")));
   expect(await puts(request)).toHaveLength(prior + 4);
+  expect(physiqueRequests).toEqual([]);
+  await page.route("**/physique-assessment", (route) => route.fulfill({
+    status: 503, json: { error: "Photo links expired. Run the assessment again." },
+  }), { times: 1 });
+  await physique.click();
+  await expect(page.getByRole("alert").filter({ hasText: "Photo links expired" })).toBeVisible();
+  await physique.click();
+  await expect(page.getByRole("heading", { name: "Mock assessment" })).toBeVisible();
+  await expect(page.getByRole("region", { name: "Legs" })).toContainText("Unclear");
+  expect(physiqueRequests).toEqual(["POST", "POST"]);
+  await expect(page.getByRole("button", { name: "Edit photos" })).toHaveCount(0);
+  const modelCalls = await (await request.post(fixture + "/analysis-count", { data: {} })).json();
+  await page.reload();
+  await expect(page.getByRole("heading", { name: "Mock assessment" })).toBeVisible();
+  await expect(page.getByRole("region", { name: "Legs" })).toContainText("Unclear");
+  await expect(physique).toHaveCount(0);
+  expect(await previews.evaluateAll((images) => images.map((image) => (image as HTMLImageElement).src))).toEqual(previewUrls);
+  expect(await Promise.all(previewUrls.map(async (url) =>
+    createHash("sha256").update(await (await request.get(url)).body()).digest("hex")))).toEqual(hashes);
+  expect(physiqueRequests).toEqual(["POST", "POST"]);
+  expect(await (await request.post(fixture + "/analysis-count", { data: {} })).json()).toBe(modelCalls);
 });
 
 test("reload distinguishes missing and present originals before any browser reconciliation", async ({ page, request }) => {
@@ -225,4 +245,111 @@ test("a delayed Save response cannot upload to an attempt replaced in another ta
   await expect(sideRegion.getByRole("button", { name: "Check upload status" })).toBeVisible();
   await expect(frontRegion.getByText("Ready", { exact: true })).toBeVisible();
   expect(await puts(request)).toHaveLength(prior + 1);
+});
+
+
+test("two assessments reopen after an API restart and only the deleted run loses its photos", async ({ page, request }) => {
+  const cases = [];
+  for (const color of ["#24365c", "#354b35"]) {
+    const { id } = await (await request.post(directApi + "/assessment-runs", { data: {} })).json();
+    const api = `${directApi}/assessment-runs/${id}`;
+    const before = (await puts(request)).length;
+    await page.goto(`/assessments/${id}`);
+    await choosePhoto(page, "front", color);
+    await page.getByRole("button", { name: "Save", exact: true }).click();
+    await expect.poll(async () => (await puts(request)).length).toBe(before + 1);
+    await request.post(fixture + "/deliver", { data: { key: (await puts(request)).at(-1) } });
+    await page.getByRole("button", { name: "Run physique assessment" }).click();
+    await expect(page.getByRole("heading", { name: "Mock assessment" })).toBeVisible();
+    const detail = await (await request.get(api)).json();
+    cases.push({ id, api, detail });
+  }
+  const count = await (await request.post(fixture + "/analysis-count", { data: {} })).json();
+  expect((await request.post(fixture + "/restart-api", { data: {} })).status()).toBe(204);
+  for (const { id, api, detail } of cases) {
+    await page.goto(`/assessments/${id}`);
+    await expect(page.getByRole("heading", { name: "Mock assessment" })).toBeVisible();
+    expect(await (await request.get(api)).json()).toEqual(detail);
+    await expect(page.locator(".photo-frame img")).toHaveAttribute("src", detail.assessment.photos[0].preview);
+  }
+  const [removed, kept] = cases;
+  // A separate deletion is still in its upload grace window.
+  const { id: pendingId } = await (await request.post(directApi + "/assessment-runs", { data: {} })).json();
+  const pendingApi = `${directApi}/assessment-runs/${pendingId}`;
+  expect((await request.post(pendingApi + "/photo-saves", { data: {
+    saveId: crypto.randomUUID(), expectedRevision: 0,
+    slots: [{ angle: "front", action: "upload", sizeBytes: 120 }],
+  } })).status()).toBe(200);
+  expect((await request.delete(pendingApi)).status()).toBe(202);
+  await page.goto(`/assessments/${removed.id}`);
+  page.once("dialog", dialog => dialog.accept());
+  await page.getByRole("button", { name: "Delete assessment" }).click();
+  await expect(page.getByRole("status").filter({ hasText: "Photo cleanup pending" })).toBeVisible();
+  await expect(page.getByRole("link", { name: removed.id, exact: true })).toHaveCount(0);
+  expect((await request.get(removed.api)).status()).toBe(404);
+  const webOrigin = new URL(page.url()).origin;
+  expect((await request.get(webOrigin + removed.detail.assessment.photos[0].preview)).status()).toBe(404);
+  await request.post(fixture + "/cleanup-deleted", { data: { runId: removed.id } });
+  await expect(page.getByText("Photos deleted. Other photo cleanup pending.", { exact: true }))
+    .toBeVisible({ timeout: 10000 });
+  expect(await (await request.get(pendingApi + "/deletion-status")).json()).toEqual({ status: "pending" });
+  await page.getByRole("link", { name: kept.id, exact: true }).click();
+  await expect(page.getByRole("heading", { name: "Mock assessment" })).toBeVisible();
+  expect((await request.get(webOrigin + kept.detail.assessment.photos[0].preview)).status()).toBe(200);
+  expect(await (await request.post(fixture + "/analysis-count", { data: {} })).json()).toBe(count);
+});
+
+test("Run assessment rejects a stale ready selection before it reaches Luna", async ({ page, request }) => {
+  const { id } = await (await request.post(directApi + "/assessment-runs", { data: {} })).json();
+  const api = `${directApi}/assessment-runs/${id}`;
+  await page.goto(`/assessments/${id}`);
+  const prior = (await puts(request)).length;
+  await choosePhoto(page, "front");
+  await choosePhoto(page, "side");
+  await page.getByRole("button", { name: "Save", exact: true }).click();
+  await expect.poll(async () => (await puts(request)).length).toBe(prior + 2);
+  for (const key of (await puts(request)).slice(prior)) {
+    await request.post(fixture + "/deliver", { data: { key } });
+  }
+  await expect(page.getByText("Assessment photos ready")).toBeVisible();
+  const { slots, revision } = await (await request.get(api + "/photos")).json();
+  const front = slots.find((slot: { angle: string }) => slot.angle === "front");
+  expect((await request.post(api + "/photo-saves", { data: {
+    saveId: crypto.randomUUID(), expectedRevision: revision,
+    slots: [{ angle: "front", action: "keep", attemptId: front.attemptId }],
+  } })).status()).toBe(200);
+  const count = await (await request.post(fixture + "/analysis-count", { data: {} })).json();
+  const action = page.getByRole("button", { name: "Run physique assessment", exact: true });
+  const blocked = page.waitForResponse(response => response.url().endsWith("/physique-assessment"));
+  await action.click();
+  expect((await blocked).status()).toBe(409);
+  await expect(page.getByText("Assessment photos changed. Review them and try again.")).toBeVisible();
+  await expect(page.locator(".photo-frame img")).toHaveCount(1);
+  expect(await (await request.post(fixture + "/analysis-count", { data: {} })).json()).toBe(count);
+  await action.click();
+  await expect(page.getByRole("heading", { name: "Mock assessment" })).toBeVisible();
+  expect(await (await request.post(fixture + "/analysis-count", { data: {} })).json()).toBe(count + 1);
+});
+
+test("checking an upload in a stale draft tab opens the already saved snapshot", async ({ page, request }) => {
+  const { id } = await (await request.post(directApi + "/assessment-runs", { data: {} })).json();
+  const api = `${directApi}/assessment-runs/${id}`;
+  const prior = (await puts(request)).length;
+  await page.goto("about:blank");
+  const photo = await syntheticJpeg(page, "#344f55");
+  const { uploads: [upload] } = await (await request.post(api + "/photo-saves", { data: {
+    saveId: crypto.randomUUID(), expectedRevision: 0,
+    slots: [{ angle: "front", action: "upload", sizeBytes: photo.length }],
+  } })).json();
+  await page.goto(`/assessments/${id}`);
+  const check = page.getByRole("button", { name: "Check upload status", exact: true });
+  await expect(check).toBeVisible();
+  const old = await (await request.get(api + "/photos")).json();
+  await page.route(/\/photos$/, route => route.fulfill({ json: old }));
+  expect((await request.put(upload.url, { data: photo, headers: upload.headers })).status()).toBe(200);
+  await request.post(fixture + "/deliver", { data: { key: (await puts(request))[prior] } });
+  expect((await request.post(api + "/physique-assessment", { headers: { "x-photo-revision": "1" } })).status()).toBe(200);
+  await check.click();
+  await expect(page.getByRole("heading", { name: "Mock assessment" })).toBeVisible();
+  await expect(check).toHaveCount(0);
 });

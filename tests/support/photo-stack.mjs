@@ -1,5 +1,6 @@
 import { createServer } from 'node:http';
 import { spawn, execFileSync } from 'node:child_process';
+import { once } from 'node:events';
 import { fileURLToPath } from 'node:url';
 import { photoTestDatabase } from '../../../fitconnect-backend/apps/base-project/test/support/photo-test-stack.mjs';
 
@@ -13,8 +14,32 @@ process.env.FILE_STORAGE_URL = 'http://127.0.0.1:4301';
 process.env.FILE_STORAGE_KEY = 'synthetic-photo-test-storage-key';
 process.env.AI_SERVICE_URL = 'http://127.0.0.1:4301';
 process.env.AI_INTERNAL_TOKEN = 'synthetic-assessment-test-token';
-const { app } = await import(new URL('apps/base-project/dist/app.js', backend));
-const { photoRepository } = await import(new URL('apps/base-project/dist/composition.js', backend));
+const { AssessmentPhotoRepository } = await import(
+  new URL('apps/base-project/dist/repositories/assessment-photo.repo.js', backend)
+);
+const photoRepository = new AssessmentPhotoRepository(db.pool);
+let api;
+let analysisRequests = 0;
+async function startApi() {
+  const appUrl = new URL('apps/base-project/dist/app.js', backend).href;
+  api = spawn(process.execPath, ['--input-type=module', '-e', `
+    const { app } = await import(${JSON.stringify(appUrl)});
+    process.on('SIGTERM', () => void app.close());
+    await app.listen({ port: 4300, host: '127.0.0.1' });
+    process.send('ready');
+  `], { stdio: ['ignore', 'inherit', 'inherit', 'ipc'] });
+  await Promise.race([
+    once(api, 'message'),
+    once(api, 'exit').then(() => { throw new Error('Fixture API stopped before readiness'); }),
+  ]);
+}
+async function stopApi() {
+  if (!api || api.exitCode !== null) return;
+  const exited = once(api, 'exit');
+  api.kill();
+  api.disconnect();
+  await exited;
+}
 const objects = new Map();
 const putKeys = [];
 
@@ -56,14 +81,39 @@ async function handle(request, response) {
     return;
   }
   const input = JSON.parse(bytes.toString());
-  if (url.pathname === '/internal/assessments') {
+  if (url.pathname === '/restart-api') {
+    await stopApi();
+    await startApi();
+    response.writeHead(204).end();
+    return;
+  }
+  if (url.pathname === '/analysis-count') {
+    response.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(analysisRequests));
+    return;
+  }
+  if (url.pathname === '/cleanup-deleted') {
+    await db.pool.query(
+      'UPDATE assessment_photo_cleanup SET not_before=now() WHERE deletion_run_id=$1', [input.runId]
+    );
+    while (await photoRepository.cleanOne(async (key) => { objects.delete(key); })) {}
+    response.writeHead(204).end();
+    return;
+  }
+  if (url.pathname === '/internal/physique-assessments') {
+    analysisRequests++;
     if (request.headers.authorization !== `Bearer ${process.env.AI_INTERNAL_TOKEN}` ||
         !input.photos.every(({ downloadUrl }) => objects.has(new URL(downloadUrl).searchParams.get('key')))) {
       response.writeHead(400).end();
       return;
     }
     response.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({
-      runId: input.runId, status: 'test_complete', angles: input.photos.map(({ angle }) => angle),
+      runId: input.runId, angles: input.photos.map(({ angle }) => angle),
+        status: 'complete', mode: 'mock', guidelineVersion: '1',
+        muscleGroups: Object.fromEntries(
+          ['chest', 'shoulders', 'biceps', 'triceps', 'abdominals', 'back', 'legs'].map(
+            (group) => [group, { visibility: 'unclear', observation: null }]
+          )
+        ),
     }));
     return;
   }
@@ -101,7 +151,7 @@ async function handle(request, response) {
   response.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(result));
 }
 fixture.listen(4301, '127.0.0.1');
-await app.listen({ port: 4300, host: '127.0.0.1' });
+await startApi();
 
 const next = spawn('pnpm', ['exec', 'next', 'dev', '--hostname', '127.0.0.1', '--port', '3300'], {
   cwd: fileURLToPath(new URL('../../', import.meta.url)),
@@ -114,7 +164,7 @@ async function shutdown(code) {
   closing = true;
   next.kill();
   fixture.close();
-  await app.close();
+  await stopApi();
   await db.close();
   process.exitCode = code;
 }

@@ -4,12 +4,18 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useCallback, useEffect, useRef, useState } from "react";
 
-type AssessmentRun = { id: string; createdAt: string };
+type AssessmentRun = {
+  id: string;
+  createdAt: string;
+  status: "draft" | "saved";
+  savedAt: string | null;
+  mode: "mock" | "live" | null;
+};
 
 type ListState =
   | { status: "loading" }
   | { status: "error" }
-  | { status: "ready"; runs: AssessmentRun[] };
+  | { status: "ready"; runs: AssessmentRun[]; pendingPhotoCleanups: number };
 
 const utcDateTime = new Intl.DateTimeFormat("en-GB", {
   dateStyle: "medium",
@@ -19,6 +25,7 @@ const utcDateTime = new Intl.DateTimeFormat("en-GB", {
 
 export function AssessmentsList() {
   const router = useRouter();
+  const [deletion, setDeletion] = useState<"pending" | "complete" | null>(null);
   const [creating, setCreating] = useState(false);
   const [creationError, setCreationError] = useState(false);
   async function createAssessment() {
@@ -43,11 +50,11 @@ export function AssessmentsList() {
   const nextAction = useRef<HTMLButtonElement>(null);
   const focusActionWhenReady = useRef(false);
 
-  const loadRuns = useCallback(async () => {
+  const loadRuns = useCallback(async (background = false) => {
     pendingRequest.current?.abort();
     const request = new AbortController();
     pendingRequest.current = request;
-    setState({ status: "loading" });
+    if (!background) setState({ status: "loading" });
 
     try {
       const response = await fetch("/api/assessment-runs", {
@@ -58,17 +65,19 @@ export function AssessmentsList() {
         return;
       }
       if (!response.ok) {
-        setState({ status: "error" });
+        if (!background) setState({ status: "error" });
         return;
       }
 
-      const { runs }: { runs: AssessmentRun[] } = await response.json();
+      const { runs, pendingPhotoCleanups }: {
+        runs: AssessmentRun[]; pendingPhotoCleanups: number;
+      } = await response.json();
       if (!request.signal.aborted) {
-        setState({ status: "ready", runs });
+        setState({ status: "ready", runs, pendingPhotoCleanups });
       }
     } catch {
       if (!request.signal.aborted) {
-        setState({ status: "error" });
+        if (!background) setState({ status: "error" });
       }
     }
   }, []);
@@ -76,6 +85,42 @@ export function AssessmentsList() {
   useEffect(() => {
     void loadRuns();
     return () => pendingRequest.current?.abort();
+  }, [loadRuns]);
+
+  const pendingPhotoCleanups = state.status === "ready" ? state.pendingPhotoCleanups : 0;
+  useEffect(() => {
+    if (!pendingPhotoCleanups) return;
+    const timer = setInterval(() => void loadRuns(true), 5000);
+    return () => clearInterval(timer);
+  }, [loadRuns, pendingPhotoCleanups]);
+
+  useEffect(() => {
+    const id = new URLSearchParams(window.location.search).get("deleted");
+    if (!id || !/^[0-9a-f-]{36}$/i.test(id)) return;
+    const controller = new AbortController();
+    let timer: ReturnType<typeof setTimeout>;
+    async function readDeletion() {
+      try {
+        const response = await fetch(`/api/assessment-runs/${encodeURIComponent(id!)}/deletion-status`, {
+          cache: "no-store", signal: controller.signal,
+        });
+        if (response.status === 404) return;
+        if (response.ok) {
+          const { status } = await response.json();
+          if (controller.signal.aborted) return;
+          setDeletion(status);
+          if (status === "complete") {
+            void loadRuns(true);
+            return;
+          }
+        }
+      } catch {
+        // Keep displaying the last confirmed state while the network recovers.
+      }
+      if (!controller.signal.aborted) timer = setTimeout(readDeletion, 4000);
+    }
+    void readDeletion();
+    return () => { controller.abort(); clearTimeout(timer); };
   }, [loadRuns]);
 
   useEffect(() => {
@@ -109,6 +154,12 @@ export function AssessmentsList() {
     );
   }
 
+  const cleanupNotice = deletion === "complete"
+    ? <p role="status">{pendingPhotoCleanups ? "Photos deleted. Other photo cleanup pending." : "Photos deleted."}</p>
+    : pendingPhotoCleanups || deletion === "pending"
+      ? <p role="status">Assessment removed. Photo cleanup pending.</p>
+      : null;
+
   if (state.runs.length === 0) {
     return (
       <div className="list-panel list-state" role="status">
@@ -116,6 +167,7 @@ export function AssessmentsList() {
           <path d="M14 5h23l20 20v33a9 9 0 0 1-9 9H14a9 9 0 0 1-9-9V14a9 9 0 0 1 9-9Z" />
           <path d="M37 5v15a5 5 0 0 0 5 5h15" />
         </svg>
+        {cleanupNotice}
         <p>No assessments yet</p>
         {newAssessment}
         {creationError && <p className="photo-error" role="alert">Couldn’t open an assessment.</p>}
@@ -132,12 +184,14 @@ export function AssessmentsList() {
           Refresh list
         </button>
       </div>
+      {cleanupNotice && <div className="assessment-cleanup-notice">{cleanupNotice}</div>}
       <ul className="run-list">
         {state.runs.map((run) => (
           <li key={run.id} className="run-row">
-            <time dateTime={run.createdAt}>
-              {utcDateTime.format(new Date(run.createdAt))} UTC
+            <time dateTime={run.savedAt ?? run.createdAt}>
+              {utcDateTime.format(new Date(run.savedAt ?? run.createdAt))} UTC
             </time>
+            <span>{run.status === "draft" ? "Draft" : run.mode === "mock" ? "Saved mock" : "Saved"}</span>
             <Link className="run-id" href={`/assessments/${run.id}`}>{run.id}</Link>
           </li>
         ))}
