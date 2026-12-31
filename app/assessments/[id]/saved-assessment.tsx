@@ -1,13 +1,15 @@
 "use client";
 
+import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useState } from "react";
-import { PhysiqueAssessment, type PhysiqueResult } from "./physique-assessment";
+import type { PhotoAngle, PhysiqueResult } from "@/lib/physique/sections";
+import { PhysiqueAssessment } from "./physique-assessment";
 
 export type SavedAssessment = {
-  version: 2;
+  version: 3;
   result: PhysiqueResult;
-  photos: { angle: "front" | "side" | "back"; attemptId: string; preview: string }[];
+  photos: { angle: PhotoAngle; attemptId: string; preview: string }[];
 };
 
 export function SavedAssessmentView({ id, assessment }: { id: string; assessment: SavedAssessment }) {
@@ -38,7 +40,6 @@ export function SavedAssessmentView({ id, assessment }: { id: string; assessment
     if (busy) return;
     setRechecking(true);
     setRecheckError("");
-    setPreview(null);
     try {
       const response = await fetch(recheckPath, { method: "POST" });
       if (await handleUnavailable(response)) return;
@@ -65,6 +66,10 @@ export function SavedAssessmentView({ id, assessment }: { id: string; assessment
       });
       if (await handleUnavailable(response)) return;
       if (response.status === 404) throw new Error("Saving rechecks is unavailable. Try again.");
+      if (response.status === 409) {
+        setPreview(null);
+        throw new Error("A newer Recheck preview exists. Reopen this assessment and run Recheck again.");
+      }
       const data = await response.json();
       if (!response.ok) throw new Error(data.error ?? "Couldn’t save the recheck. Try again.");
       setReplacement(data.result as PhysiqueResult);
@@ -107,6 +112,9 @@ export function SavedAssessmentView({ id, assessment }: { id: string; assessment
       </div>
       <PhysiqueAssessment result={replacement ?? assessment.result} />
       <div className="photo-footer">
+        <Link className="list-action training-link" href={`/assessments/${encodeURIComponent(id)}/training-setup`}>
+          Training setup
+        </Link>
         <button className="photo-primary" type="button" disabled={busy} onClick={() => void recheck()}>
           {rechecking ? "Rechecking…" : "Recheck assessment"}
         </button>

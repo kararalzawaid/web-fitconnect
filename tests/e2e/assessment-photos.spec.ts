@@ -1,11 +1,14 @@
 import { createHash } from "node:crypto";
-import { expect, test, type APIRequestContext } from "@playwright/test";
+import { expect, test, type APIRequestContext, type Locator } from "@playwright/test";
+import { sectionsByGroup } from "../../lib/physique/sections";
 import { choosePhoto, syntheticJpeg } from "../support/photos";
 
 const fixture = "http://127.0.0.1:4301";
 const directApi = "http://127.0.0.1:4300";
 const puts = async (request: APIRequestContext): Promise<string[]> =>
   (await request.get(fixture + "/puts")).json();
+const groupCard = (view: Locator, group: string) =>
+  view.locator("summary").filter({ has: view.page().getByText(group, { exact: true }) });
 
 test("save triggers PUTs, ready photos reopen, and slot errors preserve sibling progress", async ({ page, request }) => {
   const physiqueRequests: string[] = [];
@@ -66,13 +69,13 @@ test("save triggers PUTs, ready photos reopen, and slot errors preserve sibling 
   await expect(page.getByRole("alert").filter({ hasText: "Photo links expired" })).toBeVisible();
   await physique.click();
   await expect(page.getByRole("heading", { name: "Mock assessment" })).toBeVisible();
-  await expect(page.getByRole("region", { name: "Legs" })).toContainText("Unclear");
+  await expect(groupCard(page.getByRole("region", { name: "Mock assessment" }), "Legs")).toContainText("4 unclear");
   expect(physiqueRequests).toEqual(["POST", "POST"]);
   await expect(page.getByRole("button", { name: "Edit photos" })).toHaveCount(0);
   const modelCalls = await (await request.post(fixture + "/analysis-count", { data: {} })).json();
   await page.reload();
   await expect(page.getByRole("heading", { name: "Mock assessment" })).toBeVisible();
-  await expect(page.getByRole("region", { name: "Legs" })).toContainText("Unclear");
+  await expect(groupCard(page.getByRole("region", { name: "Mock assessment" }), "Legs")).toContainText("4 unclear");
   await expect(physique).toHaveCount(0);
   expect(await previews.evaluateAll((images) => images.map((image) => (image as HTMLImageElement).src))).toEqual(previewUrls);
   expect(await Promise.all(previewUrls.map(async (url) =>
@@ -84,9 +87,9 @@ test("save triggers PUTs, ready photos reopen, and slot errors preserve sibling 
   for (const width of [1440, 390]) {
     await page.setViewportSize({ width, height: 900 });
     await page.reload();
-    await expect(originalView.getByRole("heading", { level: 3 })).toHaveCount(8);
-    await expect(originalView.getByRole("region", { name: "Upper chest" })).toBeVisible();
-    await expect(originalView.getByRole("region", { name: "Legs" })).toContainText("Crop, View unavailable");
+    await expect(originalView.locator("summary")).toHaveCount(7);
+    await expect(groupCard(originalView, "Chest")).toContainText("1 visible");
+    await expect(groupCard(originalView, "Legs")).toContainText("4 unclear");
     expect(await originalView.innerText()).toBe(originalResult);
     await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth)).toBe(width);
     const reopened = await previews.evaluateAll(images => images.map(image => (image as HTMLImageElement).src));
@@ -143,12 +146,15 @@ test("save triggers PUTs, ready photos reopen, and slot errors preserve sibling 
   const savedView = page.getByRole("region", { name: "Mock assessment" });
   await expect(previewView).toBeVisible();
   await expect(previewView.getByText("Mock assessment", { exact: true })).toBeVisible();
-  const observation = await previewView.getByText(/Front view fixture result/).textContent();
+  await groupCard(previewView, "Chest").click();
+  const observation = await previewView.getByText(/Synthetic contour fixture result/).textContent();
   await expect(savedView.getByText(observation!)).toHaveCount(0);
   await page.getByRole("button", { name: "Save recheck" }).click();
   await expect(previewView).toHaveCount(0);
+  await groupCard(savedView, "Chest").click();
   await expect(savedView.getByText(observation!)).toBeVisible();
   await page.reload();
+  await groupCard(savedView, "Chest").click();
   await expect(savedView.getByText(observation!)).toBeVisible();
   expect(await (await request.post(fixture + "/analysis-count", { data: {} })).json()).toBe(modelCalls + 3);
 
@@ -453,7 +459,7 @@ test("checking an upload in a stale draft tab opens the already saved snapshot",
   await expect(check).toHaveCount(0);
 });
 
-test("the regional saved view reopens its eight regions and exact preview without analysis", async ({ page, request }) => {
+test("the saved view reopens its 26 sections and exact preview without analysis", async ({ page, request }) => {
   const { id } = await (await request.post(directApi + "/assessment-runs", { data: {} })).json();
   const api = `${directApi}/assessment-runs/${id}`;
   await page.goto("about:blank");
@@ -468,8 +474,6 @@ test("the regional saved view reopens its eight regions and exact preview withou
   const count = await (await request.post(fixture + "/analysis-count", { data: {} })).json();
   await page.goto(`/assessments/${id}`);
   const image = page.getByRole("img", { name: "front assessment photo" });
-  await expect(page.getByRole("region", { name: "Upper chest", exact: true })).toBeVisible();
-  await expect(page.getByRole("region", { name: "Chest", exact: true })).toHaveCount(0);
   const url = await image.evaluate((img: HTMLImageElement) => img.src);
   expect(await (await request.get(url)).body()).toEqual(photo);
   const result = page.getByRole("region", { name: "Mock assessment" });
@@ -477,10 +481,25 @@ test("the regional saved view reopens its eight regions and exact preview withou
   for (const width of [1440, 390]) {
     await page.setViewportSize({ width, height: 900 });
     await page.reload();
-    await expect(result.getByRole("heading", { level: 3 })).toHaveCount(8);
-    await expect(result.getByRole("region", { name: "Upper chest", exact: true })).toBeVisible();
-    await expect(result.getByRole("region", { name: "Chest", exact: true })).toHaveCount(0);
+    await expect(result.locator("summary")).toHaveCount(7);
+    await expect(result.locator("details[open]")).toHaveCount(0);
     expect(await result.innerText()).toBe(originalResult);
+    const chest = groupCard(result, "Chest");
+    await chest.press("Enter");
+    await expect(chest.locator("..").getByText("Supporting view · Front")).toBeVisible();
+    for (const summary of await result.locator("details:not([open]) summary").all().then(
+      (cards) => Promise.all(cards.map((card) => card.locator("strong").textContent()))
+    )) {
+      await groupCard(result, summary!).click();
+    }
+    await expect(result.getByRole("heading", { level: 3 })).toHaveCount(26);
+    for (const label of Object.values(sectionsByGroup).flatMap(Object.values)) {
+      await expect(result.getByRole("heading", { name: label, exact: true })).toBeVisible();
+    }
+    await expect(result.getByText("Limitations · Crop, View unavailable")).toBeVisible();
+    await expect(result.getByText("Limitations · Pose, Section indistinguishable")).toBeVisible();
+    await expect(groupCard(result, "Shoulders")).toContainText("1 partly visible");
+    await expect(result.getByText("synthetic_detail".repeat(25), { exact: true })).toBeVisible();
     await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth)).toBe(width);
     await expect(image).toBeVisible();
     expect(await image.evaluate((img: HTMLImageElement) => img.src)).toBe(url);
@@ -497,4 +516,135 @@ test("the regional saved view reopens its eight regions and exact preview withou
   await expect(result).toHaveCount(0);
   await expect(image).toHaveCount(0);
 
+});
+
+test("only the current successful Recheck token can save across tabs and keeps exact setup and photos", async ({
+  page, request, context, browser, baseURL,
+}) => {
+  const { id } = await (await request.post(directApi + "/assessment-runs", { data: {} })).json();
+  const api = `${directApi}/assessment-runs/${id}`;
+  const detail = async () => (await request.get(api)).json();
+  const setup = async () => (await request.get(api + "/training-setup")).json();
+  const livePriorities = async () => (await request.get(api + "/training-priorities")).json();
+  const count = async () => (await request.post(fixture + "/analysis-count", { data: {} })).json();
+  const savedPath = `/assessments/${id}`;
+  await page.goto(savedPath);
+  const prior = (await puts(request)).length;
+  await choosePhoto(page, "front", "#a3402c");
+  await choosePhoto(page, "side", "#344f55");
+  await choosePhoto(page, "back", "#374752");
+  await page.getByRole("button", { name: "Save", exact: true }).click();
+  await expect.poll(async () => (await puts(request)).length).toBe(prior + 3);
+  for (const key of (await puts(request)).slice(prior)) {
+    expect((await request.post(fixture + "/deliver", { data: { key } })).ok()).toBe(true);
+  }
+  await page.getByRole("button", { name: "Run physique assessment" }).click();
+  await expect(page.getByRole("heading", { name: "Mock assessment" })).toBeVisible();
+
+  const inputs = {
+    priorities: {
+      upper_chest: 4, lower_chest: 4, shoulders: null, biceps: 2,
+      triceps: null, abdominals: null, back: null, legs: null,
+    },
+    trainingDays: 2, sessionMinutes: 55, goal: "muscle_growth", experience: "intermediate",
+    equipment: "standard_gym", week: [["chest", "biceps"], [], [], ["back"], [], [], []],
+  };
+  const confirmation = await request.post(api + "/training-setup/confirm", {
+    data: { expectedRevision: 0, inputs },
+  });
+  expect(confirmation.status()).toBe(200);
+  const confirmed = await confirmation.json();
+  expect(confirmed).toEqual({ setup: { revision: 1, inputs } });
+  // Keep the live map distinguishable from the last confirmed snapshot.
+  expect((await request.patch(api + "/training-priorities", { data: { legs: 3 } })).ok()).toBe(true);
+  const prioritiesBefore = await livePriorities();
+  expect(prioritiesBefore).toEqual({ ...inputs.priorities, legs: 3 });
+  const original = (await detail()).assessment;
+  const webOrigin = new URL(page.url()).origin;
+  const previewHashes = (photos: typeof original.photos) => Promise.all(
+    photos.map(async ({ angle, preview }: { angle: string; preview: string }) => {
+      const response = await request.get(webOrigin + preview);
+      expect(response.status()).toBe(200);
+      return [angle, createHash("sha256").update(await response.body()).digest("hex")];
+    }),
+  );
+  const originalHashes = await previewHashes(original.photos);
+  expect(new Set(originalHashes.map(([, hash]) => hash)).size).toBe(3);
+
+  const other = await context.newPage();
+  await other.goto(savedPath);
+  async function recheck(tab: typeof page) {
+    const response = tab.waitForResponse((response) =>
+      response.url().endsWith("/physique-assessment/recheck") && response.request().method() === "POST",
+    );
+    await tab.getByRole("button", { name: "Recheck assessment" }).click();
+    return response;
+  }
+  async function savePreview(tab: typeof page) {
+    const response = tab.waitForResponse((response) => response.url().endsWith("/recheck/save"));
+    await tab.getByRole("button", { name: "Save recheck" }).click();
+    return response;
+  }
+  const first = await recheck(page);
+  const second = await recheck(other);
+  expect(first.status()).toBe(200);
+  expect(second.status()).toBe(200);
+  const previewA = await first.json();
+  const previewB = await second.json();
+  expect(previewB.recheckId).not.toBe(previewA.recheckId);
+  expect(previewB.result.sections.upper_chest.observation).not.toBe(previewA.result.sections.upper_chest.observation);
+  const staged = other.getByRole("region", { name: "Recheck preview" });
+  await groupCard(staged, "Chest").click();
+  expect((await request.post(fixture + "/fail-next-assessment", { data: {} })).status()).toBe(204);
+  expect((await recheck(other)).status()).toBe(503);
+  await expect(other.getByRole("alert").filter({ hasText: "Try again" })).toBeVisible();
+  await expect(staged.getByText(previewB.result.sections.upper_chest.observation)).toBeVisible();
+  expect((await detail()).assessment).toEqual(original);
+
+  expect((await savePreview(page)).status()).toBe(409);
+  await expect(page.getByText(/A newer Recheck preview exists/)).toBeVisible();
+  expect((await detail()).assessment).toEqual(original);
+  const saved = await savePreview(other);
+  expect(saved.status()).toBe(200);
+  expect((await saved.json()).result).toEqual(previewB.result);
+  const savePath = api + "/physique-assessment/recheck/save";
+  const retry = await request.post(savePath, { data: { recheckId: previewB.recheckId } });
+  expect(retry.status()).toBe(200);
+  expect((await retry.json()).result).toEqual(previewB.result);
+  const newer = await recheck(other);
+  expect(newer.status()).toBe(200);
+  expect((await newer.json()).recheckId).not.toBe(previewB.recheckId);
+  expect((await request.post(savePath, { data: { recheckId: previewB.recheckId } })).status()).toBe(409);
+
+  const countBefore = await count();
+  expect((await request.post(fixture + "/restart-api", { data: {} })).status()).toBe(204);
+  const fresh = await browser.newContext({ baseURL });
+  try {
+    const opened = await fresh.newPage();
+    await opened.goto(savedPath);
+    const savedView = opened.getByRole("region", { name: "Mock assessment" });
+    await groupCard(savedView, "Chest").click();
+    await expect(savedView.getByText(previewB.result.sections.upper_chest.observation)).toBeVisible();
+    await expect(opened.getByRole("heading", { name: "Recheck preview" })).toHaveCount(0);
+    const actual = (await detail()).assessment;
+    expect(actual).toEqual({ ...original, result: previewB.result });
+    expect(actual.result.runId).toBe(id);
+    expect(await previewHashes(actual.photos)).toEqual(originalHashes);
+    const replay = await request.post(api + "/physique-assessment");
+    expect(replay.status()).toBe(200);
+    expect(await replay.json()).toEqual(previewB.result);
+
+    await opened.getByRole("link", { name: "Training setup" }).click();
+    await expect(opened.getByRole("combobox", { name: "Chest priority", exact: true })).toHaveValue("4");
+    await expect(opened.getByRole("combobox", { name: "Legs priority", exact: true })).toHaveValue("");
+    await expect(opened.getByLabel("Session length (minutes)")).toHaveValue("55");
+    await expect(opened.getByRole("button", { name: /^Day 1 / })).toContainText("Chest, Biceps");
+    await expect(opened.getByRole("button", { name: /^Day 4 / })).toContainText("Back");
+    expect(await setup()).toEqual(confirmed);
+    expect(await livePriorities()).toEqual(prioritiesBefore);
+    expect(await count()).toBe(countBefore);
+  } finally {
+    await fresh.close();
+    await other.close();
+  }
 });

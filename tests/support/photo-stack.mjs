@@ -8,6 +8,9 @@ const backend = new URL('../../../fitconnect-backend/', import.meta.url);
 execFileSync('pnpm', ['--filter', '@fitconnect/base-project', 'build'], {
   cwd: backend, stdio: 'inherit',
 });
+const { mockPhysiqueResult } = await import(
+  new URL('apps/base-project/test/support/physique-fixture.mjs', backend)
+);
 const db = await photoTestDatabase();
 process.env.DATABASE_URL = db.databaseUrl;
 process.env.FILE_STORAGE_URL = 'http://127.0.0.1:4301';
@@ -20,6 +23,7 @@ const { AssessmentPhotoRepository } = await import(
 const photoRepository = new AssessmentPhotoRepository(db.pool);
 let api;
 let analysisRequests = 0;
+let failNextAssessment = false;
 async function startApi() {
   const appUrl = new URL('apps/base-project/dist/app.js', backend).href;
   api = spawn(process.execPath, ['--input-type=module', '-e', `
@@ -99,6 +103,11 @@ async function handle(request, response) {
     response.writeHead(204).end();
     return;
   }
+  if (url.pathname === '/fail-next-assessment') {
+    failNextAssessment = true;
+    response.writeHead(204).end();
+    return;
+  }
   if (url.pathname === '/internal/physique-assessments') {
     analysisRequests++;
     if (request.headers.authorization !== `Bearer ${process.env.AI_INTERNAL_TOKEN}` ||
@@ -106,21 +115,30 @@ async function handle(request, response) {
       response.writeHead(400).end();
       return;
     }
-    const groups = [
-      'upper_chest', 'lower_chest',
-      'shoulders', 'biceps', 'triceps', 'abdominals', 'back', 'legs',
-    ];
+    if (failNextAssessment) {
+      failNextAssessment = false;
+      response.writeHead(503, { 'content-type': 'application/json' }).end(
+        JSON.stringify({ detail: { code: 'model_timeout' } })
+      );
+      return;
+    }
+    const result = mockPhysiqueResult(input.runId, input.photos.map(({ angle }) => angle));
+    result.sections.upper_chest = {
+      visibility: 'visible',
+      observation: `Synthetic contour fixture result ${analysisRequests}`,
+      supportingAngle: result.angles[0],
+      limitations: [],
+    };
+    result.sections.front_deltoids = {
+      visibility: 'partially_visible',
+      observation: 'synthetic_detail'.repeat(25),
+      supportingAngle: result.angles[0],
+      limitations: ['pose'],
+    };
+    result.sections.quadriceps.limitations = ['crop', 'view_unavailable'];
+    result.sections.biceps_short_head.limitations = ['pose', 'section_indistinguishable'];
     response.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({
-      version: input.version,
-      result: {
-        runId: input.runId, angles: input.photos.map(({ angle }) => angle),
-        status: 'complete', mode: 'mock', guidelineVersion: '2',
-        regions: Object.fromEntries(groups.map((group) => [group, {
-          visibility: group === 'upper_chest' ? 'visible' : 'unclear',
-          observation: group === 'upper_chest' ? `Front view fixture result ${analysisRequests}` : null,
-          limitations: group === 'legs' ? ['crop', 'view_unavailable'] : [],
-        }])),
-      },
+      version: input.version, result,
     }));
     return;
   }
