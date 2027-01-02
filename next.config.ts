@@ -3,6 +3,7 @@ import type { NextConfig } from "next";
 const config: NextConfig = {
   agentRules: false,
   devIndicators: false,
+  logging: { incomingRequests: { ignore: [/^\/api\/assessment-runs\/[^/]+\/exercise-video\//] } },
   ...(process.env.FITCONNECT_E2E === "1" ? { distDir: ".next/e2e" } : {}),
   experimental: { agentUpgrade: false },
   redirects() {

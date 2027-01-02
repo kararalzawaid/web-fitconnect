@@ -2,7 +2,9 @@ import { createServer } from 'node:http';
 import { spawn, execFileSync } from 'node:child_process';
 import { once } from 'node:events';
 import { fileURLToPath } from 'node:url';
+import { readFile } from 'node:fs/promises';
 import { photoTestDatabase } from '../../../fitconnect-backend/apps/base-project/test/support/photo-test-stack.mjs';
+import { apiKey, fixtureResponse } from '../../../fitconnect-backend/apps/base-project/test/support/musclewiki-fixture.mjs';
 
 const backend = new URL('../../../fitconnect-backend/', import.meta.url);
 execFileSync('pnpm', ['--filter', '@fitconnect/base-project', 'build'], {
@@ -13,6 +15,7 @@ const { mockPhysiqueResult } = await import(
 );
 const db = await photoTestDatabase();
 process.env.DATABASE_URL = db.databaseUrl;
+process.env.MUSCLEWIKI_API_KEY = apiKey;
 process.env.FILE_STORAGE_URL = 'http://127.0.0.1:4301';
 process.env.FILE_STORAGE_KEY = 'synthetic-photo-test-storage-key';
 process.env.AI_SERVICE_URL = 'http://127.0.0.1:4301';
@@ -23,12 +26,34 @@ const { AssessmentPhotoRepository } = await import(
 const photoRepository = new AssessmentPhotoRepository(db.pool);
 let api;
 let analysisRequests = 0;
+let exerciseRequests = 0;
+let videoRequests = 0;
+const demo = await readFile(new URL('./exercise-demo.mp4', import.meta.url));
 let failNextAssessment = false;
 async function startApi() {
   const appUrl = new URL('apps/base-project/dist/app.js', backend).href;
   api = spawn(process.execPath, ['--input-type=module', '-e', `
+    const realNow = Date.now;
+    let playbackClockOffset = 0;
+    Date.now = () => realNow() + playbackClockOffset;
+    process.on('message', ({ clockOffset }) => {
+      playbackClockOffset = clockOffset;
+      process.send('clock-updated');
+    });
+    const fetchHttp = globalThis.fetch;
+    globalThis.fetch = (input, options) => {
+      const url = new URL(input);
+      if (url.origin === 'https://api.musclewiki.com') {
+        return fetchHttp('http://127.0.0.1:4301/musclewiki' + url.pathname + url.search, options);
+      }
+      return fetchHttp(input, options);
+    };
     const { app } = await import(${JSON.stringify(appUrl)});
-    process.on('SIGTERM', () => void app.close());
+    process.once('SIGTERM', () => {
+      void app.close().finally(() => {
+        if (process.connected) process.disconnect();
+      });
+    });
     await app.listen({ port: 4300, host: '127.0.0.1' });
     process.send('ready');
   `], { stdio: ['ignore', 'inherit', 'inherit', 'ipc'] });
@@ -39,10 +64,15 @@ async function startApi() {
 }
 async function stopApi() {
   if (!api || api.exitCode !== null) return;
-  const exited = once(api, 'exit');
-  api.kill();
-  api.disconnect();
-  await exited;
+  const child = api;
+  const exited = once(child, 'exit');
+  child.kill();
+  const forceExit = setTimeout(() => child.kill('SIGKILL'), 3_000).unref();
+  try {
+    await exited;
+  } finally {
+    clearTimeout(forceExit);
+  }
 }
 const objects = new Map();
 const putKeys = [];
@@ -66,6 +96,53 @@ async function handle(request, response) {
   if (url.pathname === '/puts') {
     response.setHeader('content-type', 'application/json');
     response.end(JSON.stringify(putKeys));
+    return;
+  }
+  if (url.pathname.startsWith('/musclewiki/')) {
+    if (request.headers['x-api-key'] !== apiKey) {
+      response.writeHead(401).end();
+      return;
+    }
+    const lookup = new URL(url.pathname.slice('/musclewiki'.length) + url.search, 'https://api.musclewiki.com');
+    if (lookup.pathname.startsWith('/stream/videos/branded/')) {
+      videoRequests++;
+      const range = /^bytes=(\d+)-(\d*)$/.exec(request.headers.range ?? '');
+      const start = range ? Number(range[1]) : 0;
+      const end = range?.[2] ? Math.min(Number(range[2]), demo.length - 1) : demo.length - 1;
+      const bytes = demo.subarray(start, end + 1);
+      response.writeHead(range ? 206 : 200, {
+        'cache-control': 'no-store', 'content-type': 'video/mp4',
+        'content-length': bytes.length, 'accept-ranges': 'bytes',
+        ...(range ? { 'content-range': `bytes ${start}-${end}/${demo.length}` } : {}),
+      }).end(bytes);
+      return;
+    }
+    exerciseRequests++;
+    const data = fixtureResponse(lookup);
+    response.writeHead(data === null ? 404 : 200, { 'content-type': 'application/json' }).end(JSON.stringify(data));
+    return;
+  }
+  if (url.pathname === '/exercise-lookup-counts' && request.method === 'GET') {
+    response.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ exerciseRequests, videoRequests }));
+    return;
+  }
+  if (url.pathname === '/exercise-lookup-db' && request.method === 'GET') {
+    const { rows } = await db.pool.query(
+      `SELECT r.id, r.setup_revision AS "revision", count(a.request_order)::int AS "requests",
+              count(*) FILTER (WHERE a.is_retry)::int AS "retries"
+       FROM exercise_lookup_runs r LEFT JOIN exercise_lookup_requests a ON a.lookup_id=r.id
+       WHERE r.assessment_id=$1 GROUP BY r.id ORDER BY r.started_at DESC`,
+      [url.searchParams.get('assessmentId')]
+    );
+    response.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(rows));
+    return;
+  }
+  if (url.pathname === '/exercise-playback-clock' && request.method === 'POST') {
+    const clockOffset = url.searchParams.get('expired') === 'true' ? 31 * 60 * 1000 : 0;
+    const updated = once(api, 'message');
+    api.send({ clockOffset });
+    await updated;
+    response.writeHead(204).end();
     return;
   }
   const bytes = Buffer.concat(await Array.fromAsync(request));
@@ -106,6 +183,17 @@ async function handle(request, response) {
   if (url.pathname === '/fail-next-assessment') {
     failNextAssessment = true;
     response.writeHead(204).end();
+    return;
+  }
+  if (url.pathname === '/internal/workout-exercise-catalog') {
+    if (request.headers.authorization !== `Bearer ${process.env.AI_INTERNAL_TOKEN}`) {
+      response.writeHead(401).end();
+      return;
+    }
+    const ids = new Set(Object.values(input.availableExercises).flat().map(({ id }) => id));
+    response.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({
+      muscleWikiExercises: ids.size, freeExerciseDbRecords: input.freeExerciseDb.length,
+    }));
     return;
   }
   if (url.pathname === '/internal/physique-assessments') {

@@ -19,6 +19,7 @@ import { emptyWeek } from "@/lib/training-setup/week";
 import type { SavedAssessment } from "../saved-assessment";
 import { TrainingSetupReview } from "./training-setup-review";
 import { TrainingWeek } from "./training-week";
+import { ExerciseResults } from "./exercise-results";
 
 class SetupRequestError extends Error {
   constructor(readonly status: number) {
@@ -103,6 +104,7 @@ export function TrainingSetupForm({ id }: { id: string }) {
 function TrainingSetupEditor({ path, initial }: { path: string; initial: InitialSetup }) {
   const [draft, setDraft] = useState(initial.draft);
   const [revision, setRevision] = useState(initial.revision);
+  const [confirmedRevision, setConfirmedRevision] = useState(initial.revision);
   const [review, setReview] = useState<PlannerInputs | null>(null);
   const [confirmed, setConfirmed] = useState(false);
   const [saving, setSaving] = useState(false);
@@ -161,6 +163,7 @@ function TrainingSetupEditor({ path, initial }: { path: string; initial: Initial
       if (!setup) throw new Error("Missing confirmed planner inputs");
       setDraft(setup.inputs);
       setRevision(setup.revision);
+      setConfirmedRevision(setup.revision);
       setReview(setup.inputs);
       setConfirmed(true);
     } catch (error) {
@@ -170,6 +173,7 @@ function TrainingSetupEditor({ path, initial }: { path: string; initial: Initial
         try {
           const current = await requestJson<SetupResponse>(`${path}/training-setup`);
           setLatest(current);
+          setConfirmedRevision(current.setup?.revision ?? 0);
           setProblem("Training setup changed. Load the latest values or review your edits again.");
         } catch (readError) {
           if (isUnavailable(readError)) setUnavailable(true);
@@ -185,8 +189,7 @@ function TrainingSetupEditor({ path, initial }: { path: string; initial: Initial
 
   if (unavailable) return <p role="alert">This assessment is no longer available.</p>;
 
-  if (review) {
-    return (
+  const editor = review ? (
       <div className="training-form">
         <h2 ref={viewHeading} tabIndex={-1}>{confirmed ? "Confirmed planner inputs" : "Review planner inputs"}</h2>
         {confirmed && <p className="photo-ready" role="status">Training setup saved.</p>}
@@ -214,10 +217,7 @@ function TrainingSetupEditor({ path, initial }: { path: string; initial: Initial
           )}
         </div>
       </div>
-    );
-  }
-
-  return (
+  ) : (
     <form className="training-form" onSubmit={openReview}>
       <section className="training-panel list-panel">
         <h2 ref={viewHeading} tabIndex={-1}>Muscle group priorities</h2>
@@ -282,5 +282,14 @@ function TrainingSetupEditor({ path, initial }: { path: string; initial: Initial
         </button>
       </div>
     </form>
+  );
+
+  return (
+    <>
+      {editor}
+      {confirmedRevision > 0 && (
+        <ExerciseResults key={confirmedRevision} path={path} revision={confirmedRevision} editing={!confirmed} />
+      )}
+    </>
   );
 }
