@@ -1,14 +1,3 @@
-export const regionLabels = {
-  upper_chest: "Upper chest",
-  lower_chest: "Lower chest",
-  shoulders: "Shoulders",
-  biceps: "Biceps",
-  triceps: "Triceps",
-  abdominals: "Abdominals",
-  back: "Back",
-  legs: "Legs",
-} as const;
-
 export const muscleGroupLabels = {
   chest: "Chest",
   biceps: "Biceps",
@@ -31,14 +20,9 @@ export const experienceLabels = {
   advanced: "Advanced",
 } as const;
 
-export type RegionId = keyof typeof regionLabels;
 export type MuscleGroup = keyof typeof muscleGroupLabels;
-export type Priorities = Record<RegionId, number | null>;
 
-export const regionIds = Object.keys(regionLabels) as RegionId[];
-export const muscleGroups = Object.keys(muscleGroupLabels) as MuscleGroup[];
-
-export const groupForRegion: Record<RegionId, MuscleGroup> = {
+const groupForRegion = {
   upper_chest: "chest",
   lower_chest: "chest",
   shoulders: "shoulders",
@@ -47,9 +31,15 @@ export const groupForRegion: Record<RegionId, MuscleGroup> = {
   abdominals: "abdomen",
   back: "back",
   legs: "legs",
-};
+} as const satisfies Record<string, MuscleGroup>;
 
-export function regionsForGroup(group: MuscleGroup) {
+export type RegionId = keyof typeof groupForRegion;
+export type Priorities = Record<RegionId, number | null>;
+
+const regionIds = Object.keys(groupForRegion) as RegionId[];
+export const muscleGroups = Object.keys(muscleGroupLabels) as MuscleGroup[];
+
+function regionsForGroup(group: MuscleGroup) {
   return regionIds.filter((region) => groupForRegion[region] === group);
 }
 

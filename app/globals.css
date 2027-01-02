@@ -310,3 +310,33 @@ body {
 @media (max-width: 680px) {
   .physique-counts { display: flex; margin: 0.35rem 0 0; }
 }
+
+
+.exercise-demo video {
+  display: block;
+  width: min(100%, 22rem);
+  max-height: 23rem;
+  object-fit: contain;
+}
+
+.musclewiki-log {
+  min-width: 0;
+  margin-block: 0.9rem 1rem;
+  padding: clamp(0.75rem, 2vw, 1rem);
+  border: 1px solid var(--line);
+  border-radius: 0.55rem;
+}
+.musclewiki-log-entry { margin-block-start: 0.65rem; }
+.musclewiki-log-entry summary { cursor: pointer; color: var(--accent); font-weight: 650; }
+.musclewiki-log-context, .musclewiki-log small { color: var(--muted); }
+.musclewiki-log small { display: block; margin-top: 0.2rem; }
+.musclewiki-log-scroll { overflow-x: auto; margin-block-start: 0.65rem; }
+.musclewiki-log table { border-collapse: collapse; width: 100%; font-size: 0.9rem; }
+.musclewiki-log th, .musclewiki-log td {
+  border-top: 1px solid var(--line);
+  padding: 0.55rem 0.65rem;
+  text-align: left;
+  vertical-align: top;
+}
+.musclewiki-log th, .musclewiki-log-number, .musclewiki-log code { white-space: nowrap; }
+.musclewiki-log-number { font-variant-numeric: tabular-nums; }
